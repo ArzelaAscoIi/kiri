@@ -24,8 +24,7 @@ const MAX_JSON: u64 = 4 << 20;
 /// Image archives carry manifests, configs, and layer blobs (not individual
 /// files inside layers), so real archives stay orders of magnitude below this.
 const MAX_ARCHIVE_ENTRIES: usize = 16_384;
-/// Maximum recursion depth and total descriptors walked in an OCI index tree.
-const MAX_OCI_DEPTH: usize = 8;
+/// Maximum total descriptors walked in an OCI index tree.
 const MAX_OCI_STEPS: usize = 1024;
 
 /// Reads an archive into the store. Returns the images it named.
@@ -409,7 +408,7 @@ fn oci_candidates(
     depth: usize,
     steps: &mut usize,
 ) -> io::Result<Vec<Candidate>> {
-    if depth > MAX_OCI_DEPTH {
+    if depth > crate::oci::MAX_INDEX_DEPTH {
         return Err(invalid("OCI index is nested too deeply"));
     }
     if *steps >= MAX_OCI_STEPS {
