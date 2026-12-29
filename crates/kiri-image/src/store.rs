@@ -2660,7 +2660,7 @@ mod tests {
         let _pins = store.hold_image(&img);
         assert!(store.image_owns_manifest_digest(&img, &inner));
         let _ = store.prune_unreferenced_blobs(&[]).unwrap();
-        assert!(store.blob_size(&inner).is_some(), "nested index after 1,030 siblings must survive prune");
+        assert!(store.blob_size(&inner).is_some(), "nested index after 1,023 siblings must survive prune");
         drop(_pins);
         store.remove_image("many:1").unwrap();
 

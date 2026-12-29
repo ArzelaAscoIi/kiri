@@ -264,21 +264,45 @@ mod tests {
             }
         }
 
-        // Deep-first shared index: root lists a deep branch (reaching `shared` at
-        // depth MAX_INDEX_DEPTH - 1) first and a short branch (depth 1) second.
-        // BFS visits `shared` at depth 1 first so `child` at depth 2 is exposed.
+        // Deep-first shared index in an isolated store (so earlier images cannot
+        // pre-populate `child_d`): root lists the short branch FIRST and the deep
+        // branch SECOND so a LIFO stack visits the deep branch first and marks
+        // `shared_d` seen at depth MAX_INDEX_DEPTH - 1 (dropping `child_d`),
+        // while BFS visits `shared_d` at depth 1 first and records `child_d`.
+        let bfs_root_dir = std::env::temp_dir().join(format!("kiri-moby-nested-bfs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bfs_root_dir);
+        let bfs_store = Store::open(&bfs_root_dir).unwrap();
+        bfs_store.use_native_checks();
+        let save_bfs = |bytes: &[u8]| -> String {
+            let d = kiri_image::store::sha256_digest(bytes);
+            if bfs_store.blob_size(&d).is_none() {
+                let mut w = bfs_store.blob_writer(&d).unwrap();
+                w.write_all(bytes).unwrap();
+                w.finish().unwrap();
+            }
+            d
+        };
+        let bfs_cfg_d = save_bfs(&cfg);
+        let bfs_leaf = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": MANIFEST,
+            "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": bfs_cfg_d, "size": cfg.len()},
+            "layers": []
+        }))
+        .unwrap();
+        let bfs_leaf_d = save_bfs(&bfs_leaf);
         let child_idx = serde_json::to_vec(&serde_json::json!({
             "schemaVersion": 2,
             "mediaType": INDEX,
             "manifests": [{
                 "mediaType": MANIFEST,
-                "digest": leaf_d,
-                "size": leaf.len(),
+                "digest": bfs_leaf_d,
+                "size": bfs_leaf.len(),
                 "platform": {"os": host.os, "architecture": host.architecture}
             }]
         }))
         .unwrap();
-        let child_d = save(&child_idx);
+        let child_d = save_bfs(&child_idx);
         let shared_idx = serde_json::to_vec(&serde_json::json!({
             "schemaVersion": 2,
             "mediaType": INDEX,
@@ -290,7 +314,7 @@ mod tests {
             }]
         }))
         .unwrap();
-        let shared_d = save(&shared_idx);
+        let shared_d = save_bfs(&shared_idx);
         let mut cur_d = shared_d.clone();
         let mut cur_sz = shared_idx.len();
         for _ in 0..(kiri_image::oci::MAX_INDEX_DEPTH - 2) {
@@ -306,7 +330,7 @@ mod tests {
             }))
             .unwrap();
             cur_sz = step.len();
-            cur_d = save(&step);
+            cur_d = save_bfs(&step);
         }
         let bfs_root = serde_json::to_vec(&serde_json::json!({
             "schemaVersion": 2,
@@ -314,25 +338,26 @@ mod tests {
             "manifests": [
                 {
                     "mediaType": INDEX,
-                    "digest": cur_d,
-                    "size": cur_sz,
-                    "platform": {"os": "linux", "architecture": "ppc64le"}
-                },
-                {
-                    "mediaType": INDEX,
                     "digest": shared_d,
                     "size": shared_idx.len(),
                     "platform": {"os": host.os, "architecture": host.architecture}
+                },
+                {
+                    "mediaType": INDEX,
+                    "digest": cur_d,
+                    "size": cur_sz,
+                    "platform": {"os": "linux", "architecture": "ppc64le"}
                 }
             ]
         }))
         .unwrap();
-        let bfs_root_d = save(&bfs_root);
+        let bfs_root_d = save_bfs(&bfs_root);
         let bfs_target = Target { media_type: INDEX.into(), digest: bfs_root_d.clone(), size: bfs_root.len() as i64, annotations: Default::default() };
-        let bfs_img = image_for(&store, "docker.io/library/bfs-shared:1", &bfs_target).unwrap();
-        store.put_image(bfs_img).unwrap();
-        let all_bfs = content(&store);
+        let bfs_img = image_for(&bfs_store, "docker.io/library/bfs-shared:1", &bfs_target).unwrap();
+        bfs_store.put_image(bfs_img).unwrap();
+        let all_bfs = content(&bfs_store);
         assert!(all_bfs.contains_key(&child_d), "BFS must visit shared index at depth 1 so child at depth 2 is recorded");
+        let _ = std::fs::remove_dir_all(&bfs_root_dir);
 
         // Nesting beyond MAX_INDEX_DEPTH is refused.
         let deep = build_chain(kiri_image::oci::MAX_INDEX_DEPTH + 1);
