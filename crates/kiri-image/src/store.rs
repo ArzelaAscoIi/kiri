@@ -1433,11 +1433,114 @@ impl Store {
         Some(pin)
     }
 
+    /// Intermediate nested OCI index digests strictly between `root` and
+    /// `target` that lie on a stored path from `root` to `target`. Bounded by
+    /// [`crate::oci::MAX_INDEX_DEPTH`] with cycle protection and memoization so
+    /// sibling-platform nested indexes are never leaked when one platform image
+    /// is deleted and diamond index graphs stay linear.
+    fn nested_index_digests(&self, root: &str, target: &str) -> Vec<String> {
+        const MAX_VISITS: usize = 1024;
+        struct WalkState {
+            path: Vec<String>,
+            found: Vec<String>,
+            reached: std::collections::HashSet<String>,
+            failed_at: std::collections::HashMap<String, usize>,
+            visits: usize,
+        }
+        fn walk(store: &Store, cur: &str, target: &str, depth: usize, st: &mut WalkState) -> (bool, bool) {
+            if depth >= crate::oci::MAX_INDEX_DEPTH || st.visits >= MAX_VISITS {
+                return (false, false);
+            }
+            if st.reached.contains(cur) {
+                return (true, false);
+            }
+            if st.failed_at.get(cur).is_some_and(|&d| d <= depth) {
+                return (false, false);
+            }
+            st.visits += 1;
+            let Ok(bytes) = store.read_manifest(cur) else { return (false, false) };
+            let Ok(m) = crate::oci::Manifest::parse(&bytes) else { return (false, false) };
+            if !m.is_index() {
+                return (false, false);
+            }
+            let mut reached = false;
+            let mut saw_cycle = false;
+            for child in &m.manifests {
+                if child.digest == target {
+                    reached = true;
+                    continue;
+                }
+                if depth + 1 >= crate::oci::MAX_INDEX_DEPTH || store.blob_size(&child.digest).is_none() {
+                    continue;
+                }
+                if st.path.iter().any(|p| p == &child.digest) {
+                    saw_cycle = true;
+                    continue;
+                }
+                st.path.push(child.digest.clone());
+                let (hit, child_cycle) = walk(store, &child.digest, target, depth + 1, st);
+                st.path.pop();
+                saw_cycle |= child_cycle;
+                if hit {
+                    if !st.found.iter().any(|d| d == &child.digest) {
+                        st.found.push(child.digest.clone());
+                    }
+                    reached = true;
+                }
+            }
+            if reached {
+                st.reached.insert(cur.to_owned());
+            } else if !saw_cycle && st.visits < MAX_VISITS {
+                st.failed_at.entry(cur.to_owned()).and_modify(|d| *d = (*d).min(depth)).or_insert(depth);
+            }
+            (reached, saw_cycle)
+        }
+        let mut st = WalkState {
+            path: vec![root.to_owned()],
+            found: Vec::new(),
+            reached: std::collections::HashSet::new(),
+            failed_at: std::collections::HashMap::new(),
+            visits: 0,
+        };
+        walk(self, root, target, 0, &mut st);
+        st.found
+    }
+
+    /// Every blob digest `image` owns in this store, including any stored
+    /// intermediate nested OCI indexes between `image.index_digest` and
+    /// `image.digest`.
+    pub fn image_referenced_digests(&self, image: &Image) -> Vec<String> {
+        let mut out: Vec<String> = image.referenced_digests().map(str::to_owned).collect();
+        if let Some(root) = image.index_digest.as_deref()
+            && image.digest != image.config_digest
+        {
+            for d in self.nested_index_digests(root, &image.digest) {
+                if !out.iter().any(|existing| existing == &d) {
+                    out.push(d);
+                }
+            }
+        }
+        out
+    }
+
+    /// True if `digest` is `image`'s manifest, outermost index, or an
+    /// intermediate nested index leading from `image.index_digest` to `image.digest`.
+    pub fn image_owns_manifest_digest(&self, image: &Image, digest: &str) -> bool {
+        if image.digest == digest || image.index_digest.as_deref() == Some(digest) {
+            return true;
+        }
+        image.index_digest.as_deref().is_some_and(|root| {
+            image.digest != image.config_digest
+                && self.nested_index_digests(root, &image.digest).iter().any(|d| d == digest)
+        })
+    }
+
     /// Keeps every blob `image` references (config, raw manifest, multi-arch
-    /// index, and layers) from deletion until the returned pins are dropped.
+    /// and nested indexes, and layers) from deletion until the returned pins are dropped.
     pub fn hold_image(&self, image: &Image) -> Vec<Pin> {
+        let refs = self.image_referenced_digests(image);
         let _one = BLOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        image.referenced_digests().filter_map(|d| self.blob_path(d).ok()).map(Pin::take).collect()
+        refs.iter().filter_map(|d| self.blob_path(d).ok()).map(Pin::take).collect()
     }
 
     /// Removes the image and deletes blobs no remaining image uses and
@@ -1460,8 +1563,9 @@ impl Store {
         if self.has_index_damage_locked() {
             return;
         }
-        let in_use = |d: &str| images.iter().any(|i| i.referenced_digests().any(|r| r == d));
-        let unused: Vec<String> = gone.referenced_digests().filter(|d| !in_use(d)).map(str::to_owned).collect();
+        let gone_refs = self.image_referenced_digests(gone);
+        let in_use: std::collections::HashSet<String> = images.iter().flat_map(|i| self.image_referenced_digests(i)).collect();
+        let unused: Vec<String> = gone_refs.into_iter().filter(|d| !in_use.contains(d)).collect();
         let held = self.kept_elsewhere(&unused);
         let mut deleted = Vec::new();
         for d in unused.into_iter().filter(|d| !held.contains(d)) {
@@ -1482,7 +1586,7 @@ impl Store {
         if self.has_index_damage_locked() {
             return Ok(());
         }
-        if !images.iter().any(|i| i.referenced_digests().any(|r| r == digest)) && self.kept_elsewhere(&[digest.to_owned()]).is_empty() && self.remove_unpinned(digest) {
+        if !images.iter().any(|i| self.image_referenced_digests(i).iter().any(|r| r == digest)) && self.kept_elsewhere(&[digest.to_owned()]).is_empty() && self.remove_unpinned(digest) {
             let deleted = [digest.to_owned()];
             self.forget_diff_ids(&deleted);
             crate::compress::forget_gzip_meta(&self.root, &deleted);
@@ -1498,7 +1602,7 @@ impl Store {
         let Some(images) = self.db.try_read_non_mutating()? else {
             return Ok(false);
         };
-        let keep = build_keep_hexes(&images, keep_digests);
+        let keep = build_keep_hexes(self, &images, keep_digests);
         if let Ok(entries) = fs::read_dir(self.root.join("blobs/sha256")) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
@@ -1563,7 +1667,7 @@ impl Store {
         if self.has_index_damage_locked() {
             return Ok((0, 0));
         }
-        let keep = build_keep_hexes(&images, keep_digests);
+        let keep = build_keep_hexes(self, &images, keep_digests);
         let mut deleted = Vec::new();
         let mut deleted_hexes = Vec::new();
         let mut reclaimed = 0u64;
@@ -2213,12 +2317,11 @@ fn touch_file_mtime(path: &Path) -> io::Result<()> {
     }
 }
 
-fn build_keep_hexes(images: &[Image], keep_digests: &[String]) -> std::collections::HashSet<String> {
+fn build_keep_hexes(store: &Store, images: &[Image], keep_digests: &[String]) -> std::collections::HashSet<String> {
     let mut keep: std::collections::HashSet<String> = images
         .iter()
-        .flat_map(|i| i.referenced_digests())
-        .filter_map(|d| digest_hex(d).ok())
-        .map(str::to_ascii_lowercase)
+        .flat_map(|i| store.image_referenced_digests(i))
+        .filter_map(|d| digest_hex(&d).ok().map(str::to_ascii_lowercase))
         .collect();
     for d in keep_digests {
         if let Ok(hex) = digest_hex(d) {

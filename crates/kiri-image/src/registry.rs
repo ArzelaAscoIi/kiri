@@ -1425,6 +1425,7 @@ impl Client {
         // attestations. The image keeps the outer one, which the tag names.
         let mut digest = sha256_digest(&bytes);
         let mut index: Option<(String, Vec<u8>)> = None;
+        let mut extra_indexes: Vec<(String, Vec<u8>)> = Vec::new();
         let (mut manifest, mut manifest_bytes) = (manifest, bytes);
         let mut depth = 0;
         while let Some(entries) = manifest.manifests.take() {
@@ -1453,10 +1454,14 @@ impl Client {
             manifest = serde_json::from_slice(&entry_bytes).map_err(|e| Error::Manifest(e.to_string()))?;
             crate::oci::Manifest::parse(&entry_bytes).map_err(|e| Error::Manifest(e.to_string()))?;
             let parent = (std::mem::replace(&mut digest, entry.digest.clone()), std::mem::replace(&mut manifest_bytes, entry_bytes));
-            index.get_or_insert(parent);
+            if index.is_none() {
+                index = Some(parent);
+            } else {
+                extra_indexes.push(parent);
+            }
         }
         let (index_digest, index_bytes) = index.unzip();
-        Ok(Resolved { target: r.clone(), index_digest, index_bytes, digest, manifest, manifest_bytes, media_type })
+        Ok(Resolved { target: r.clone(), index_digest, index_bytes, extra_indexes, digest, manifest, manifest_bytes, media_type })
     }
 
     /// The second half of a pull: the config and layers of `resolved`,
@@ -1475,7 +1480,7 @@ impl Client {
         tee: Option<&dyn LayerTee>,
         record: bool,
     ) -> Result<Image, Error> {
-        let Resolved { target, index_digest, index_bytes, digest, manifest, manifest_bytes, media_type } = resolved;
+        let Resolved { target, index_digest, index_bytes, extra_indexes, digest, manifest, manifest_bytes, media_type } = resolved;
         let (Some(config), Some(layers)) = (manifest.config.as_ref(), manifest.layers.as_ref()) else {
             return Err(Error::Manifest(format!("{media_type} has no config or layers")));
         };
@@ -1707,6 +1712,9 @@ impl Client {
             };
             save_raw(digest, manifest_bytes)?;
             if let (Some(idx_digest), Some(idx_bytes)) = (index_digest.as_deref(), index_bytes.as_deref()) {
+                save_raw(idx_digest, idx_bytes)?;
+            }
+            for (idx_digest, idx_bytes) in extra_indexes {
                 save_raw(idx_digest, idx_bytes)?;
             }
             if cancel.is_cancelled() {
@@ -2632,6 +2640,7 @@ struct Resolved {
     target: Reference,
     index_digest: Option<String>,
     index_bytes: Option<Vec<u8>>,
+    extra_indexes: Vec<(String, Vec<u8>)>,
     digest: String,
     manifest: Manifest,
     manifest_bytes: Vec<u8>,
@@ -4943,6 +4952,7 @@ mod tests {
             }
             let top = docs.last().unwrap().clone();
             let top_digest = sha256_digest(&top.1);
+            let all_index_digests: Vec<String> = docs[1..].iter().map(|(_, b)| sha256_digest(b)).collect();
             let config = config.clone();
             let (host, _) = path_server(move |path| {
                 if path.ends_with("/manifests/1") {
@@ -4959,13 +4969,29 @@ mod tests {
             let store = Store::open(root.join(indexes.to_string())).unwrap();
             store.use_native_checks();
             let r = Reference::parse(&format!("{host}/nested:1")).unwrap();
-            (test_client().pull(&store, &r, &platform, &|_| {}), top_digest)
+            (test_client().pull(&store, &r, &platform, &|_| {}), store, top_digest, all_index_digests)
         };
         for indexes in [1, 2, 3] {
-            let (image, top) = pull(indexes);
+            let (image, store, top, all_indexes) = pull(indexes);
             let image = image.unwrap_or_else(|e| panic!("{indexes} indexes: {e}"));
             assert_eq!(image.digest, sha256_digest(&manifest));
             assert_eq!(image.index_digest, Some(top));
+            // Every outer and intermediate index blob is stored, pinned by image_referenced_digests,
+            // preserved across prune_blobs, and cleaned up when the image is removed.
+            let refs = store.image_referenced_digests(&image);
+            for d in &all_indexes {
+                assert!(store.blob_size(d).is_some(), "index {d} must be stored (depth={indexes})");
+                assert!(refs.iter().any(|r| r == d), "index {d} must be referenced (depth={indexes})");
+                assert!(store.image_owns_manifest_digest(&image, d), "image must own index {d}");
+            }
+            let _ = store.prune_unreferenced_blobs(&[]).unwrap();
+            for d in &all_indexes {
+                assert!(store.blob_size(d).is_some(), "prune_unreferenced_blobs must retain index {d} while image exists");
+            }
+            store.remove_image(&image.name).unwrap();
+            for d in &all_indexes {
+                assert!(store.blob_size(d).is_none(), "remove_image must delete index {d}");
+            }
         }
         let err = pull(crate::oci::MAX_INDEX_DEPTH + 1).0.unwrap_err();
         assert!(err.to_string().contains("nested too deeply"), "{err}");

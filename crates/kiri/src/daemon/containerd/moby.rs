@@ -90,17 +90,27 @@ pub fn content(store: &Store) -> BTreeMap<String, Content> {
     for i in store.images().unwrap_or_default() {
         let source = Reference::parse(&i.name).ok().filter(|_| !i.name.starts_with("sha256:")).map(|r| (format!("containerd.io/distribution.source.{}", r.registry), r.repository.clone()));
         let src = || source.iter().cloned().collect::<Labels>();
-        // The index: its children that are here.
-        if let Some(idx) = &i.index_digest
-            && let Ok(m) = store.read_manifest(idx).and_then(|b| Manifest::parse(&b))
-        {
-            let mut l = src();
-            for (n, c) in m.manifests.iter().enumerate() {
-                if store.blob_size(&c.digest).is_some() {
-                    l.insert(format!("containerd.io/gc.ref.content.m.{n}"), c.digest.clone());
+        // The index and any nested indexes: their children that are here.
+        if let Some(root_idx) = &i.index_digest {
+            let mut todo = vec![(root_idx.clone(), 0usize)];
+            let mut seen = std::collections::HashSet::new();
+            while let Some((idx, depth)) = todo.pop() {
+                if depth >= kiri_image::oci::MAX_INDEX_DEPTH || !seen.insert(idx.clone()) {
+                    continue;
                 }
+                let Ok(m) = store.read_manifest(&idx).and_then(|b| Manifest::parse(&b)) else { continue };
+                if !m.is_index() {
+                    continue;
+                }
+                let mut l = src();
+                for (n, c) in m.manifests.iter().enumerate() {
+                    if store.blob_size(&c.digest).is_some() {
+                        l.insert(format!("containerd.io/gc.ref.content.m.{n}"), c.digest.clone());
+                        todo.push((c.digest.clone(), depth + 1));
+                    }
+                }
+                add(&mut out, &idx, l);
             }
-            add(&mut out, idx, l);
         }
         let mut l = src();
         l.insert("containerd.io/gc.ref.content.config".into(), i.config_digest.clone());
@@ -128,21 +138,34 @@ pub fn diff_ids(store: &Store, config: &str) -> Vec<String> {
     v["rootfs"]["diff_ids"].as_array().map(|a| a.iter().filter_map(|d| d.as_str()).map(str::to_owned).collect()).unwrap_or_default()
 }
 
-/// The Docker image record for `target` (a manifest, or an index from
-/// which the engine's platform is picked), all of it in the store.
+/// The Docker image record for `target` (a manifest, or an index, possibly
+/// nested, from which the engine's platform is picked), all of it in the store.
 pub fn image_for(store: &Store, name: &str, target: &Target) -> std::io::Result<Image> {
     let short = short_name(name);
-    let m = Manifest::parse(&store.read_manifest(&target.digest)?)?;
+    let mut cur = target.digest.clone();
+    let mut m = Manifest::parse(&store.read_manifest(&cur)?)?;
     if !m.is_index() {
-        return oci::image_from_manifest(store, short, &target.digest, None);
+        return oci::image_from_manifest(store, short, &cur, None);
     }
     let host = kiri_image::Platform::host_linux();
-    let child = m
-        .manifests
-        .iter()
-        .find(|c| c.platform.as_ref().is_some_and(|p| oci::platform_matches(p, &host.os, &host.architecture)) && store.blob_size(&c.digest).is_some())
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("{}: no {host} manifest in the store", target.digest)))?;
-    oci::image_from_manifest(store, short, &child.digest, Some(target.digest.clone()))
+    let mut depth = 0usize;
+    while m.is_index() {
+        depth += 1;
+        if depth > kiri_image::oci::MAX_INDEX_DEPTH {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{}: index is nested too deeply", target.digest),
+            ));
+        }
+        let child = m
+            .manifests
+            .iter()
+            .find(|c| c.platform.as_ref().is_some_and(|p| oci::platform_matches(p, &host.os, &host.architecture)) && store.blob_size(&c.digest).is_some())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("{}: no {host} manifest in the store", target.digest)))?;
+        cur = child.digest.clone();
+        m = Manifest::parse(&store.read_manifest(&cur)?)?;
+    }
+    oci::image_from_manifest(store, short, &cur, Some(target.digest.clone()))
 }
 
 #[cfg(test)]
@@ -158,5 +181,94 @@ mod tests {
         for s in ["alpine:3.21", "bitnami/redis:7", "ghcr.io/o/r:1", id.as_str()] {
             assert_eq!(short_name(&full_name(s)), s);
         }
+    }
+
+    #[test]
+    fn nested_index_resolves_in_moby_image_for_and_content() {
+        use std::io::Write;
+        const INDEX: &str = "application/vnd.oci.image.index.v1+json";
+        const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+        let root = std::env::temp_dir().join(format!("kiri-moby-nested-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::open(&root).unwrap();
+        store.use_native_checks();
+        let host = kiri_image::Platform::host_linux();
+        let save = |bytes: &[u8]| -> String {
+            let d = kiri_image::store::sha256_digest(bytes);
+            if store.blob_size(&d).is_none() {
+                let mut w = store.blob_writer(&d).unwrap();
+                w.write_all(bytes).unwrap();
+                w.finish().unwrap();
+            }
+            d
+        };
+        let cfg = serde_json::to_vec(&serde_json::json!({
+            "architecture": host.architecture,
+            "os": host.os,
+            "rootfs": {"type": "layers", "diff_ids": []}
+        }))
+        .unwrap();
+        let cfg_d = save(&cfg);
+        let leaf = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": MANIFEST,
+            "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": cfg_d, "size": cfg.len()},
+            "layers": []
+        }))
+        .unwrap();
+        let leaf_d = save(&leaf);
+
+        let build_chain = |levels: usize| -> Vec<String> {
+            let mut digests = vec![leaf_d.clone()];
+            let mut cur_kind = MANIFEST;
+            let mut cur_len = leaf.len();
+            for _ in 0..levels {
+                let child = digests.last().unwrap().clone();
+                let idx = serde_json::to_vec(&serde_json::json!({
+                    "schemaVersion": 2,
+                    "mediaType": INDEX,
+                    "manifests": [{
+                        "mediaType": cur_kind,
+                        "digest": child,
+                        "size": cur_len,
+                        "platform": {"os": host.os, "architecture": host.architecture}
+                    }]
+                }))
+                .unwrap();
+                cur_len = idx.len();
+                cur_kind = INDEX;
+                digests.push(save(&idx));
+            }
+            digests
+        };
+
+        // 2-level and 3-level nested indexes resolve cleanly via image_for and expose all levels in content().
+        for levels in [2usize, 3] {
+            let chain = build_chain(levels);
+            let top = chain.last().unwrap().clone();
+            let target = Target { media_type: INDEX.into(), digest: top.clone(), size: store.blob_size(&top).unwrap() as i64, annotations: Default::default() };
+            let img = image_for(&store, &format!("docker.io/library/nested:{levels}"), &target).unwrap();
+            assert_eq!(img.digest, leaf_d);
+            assert_eq!(img.index_digest.as_deref(), Some(top.as_str()));
+            store.put_image(img).unwrap();
+            let all = content(&store);
+            for (idx_pos, d) in chain.iter().enumerate().skip(1) {
+                let rec = all.get(d).unwrap_or_else(|| panic!("missing content record for level {idx_pos} ({d})"));
+                assert_eq!(
+                    rec.labels.get("containerd.io/gc.ref.content.m.0").map(String::as_str),
+                    Some(chain[idx_pos - 1].as_str()),
+                    "gc ref mismatch at level {idx_pos}"
+                );
+            }
+        }
+
+        // Nesting beyond MAX_INDEX_DEPTH is refused.
+        let deep = build_chain(kiri_image::oci::MAX_INDEX_DEPTH + 1);
+        let deep_top = deep.last().unwrap().clone();
+        let target = Target { media_type: INDEX.into(), digest: deep_top.clone(), size: store.blob_size(&deep_top).unwrap() as i64, annotations: Default::default() };
+        let err = image_for(&store, "docker.io/library/deep:1", &target).unwrap_err();
+        assert!(err.to_string().contains("nested too deeply"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
