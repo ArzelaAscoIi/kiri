@@ -1434,76 +1434,90 @@ impl Store {
     }
 
     /// Intermediate nested OCI index digests strictly between `root` and
-    /// `target` that lie on a stored path from `root` to `target`. Bounded by
-    /// [`crate::oci::MAX_INDEX_DEPTH`] with cycle protection and memoization so
-    /// sibling-platform nested indexes are never leaked when one platform image
-    /// is deleted and diamond index graphs stay linear.
+    /// `target` that lie on a stored path of length <= [`crate::oci::MAX_INDEX_DEPTH`]
+    /// from `root` to `target`. Uses a two-pass BFS (forward from `root`, reverse
+    /// from `target`) so each unique stored index blob is read at most once,
+    /// sibling leaf manifests are skipped without reading disk, shared indexes at
+    /// multiple depths are classified accurately, and sibling-platform nested
+    /// indexes are never leaked when one platform image is deleted.
     fn nested_index_digests(&self, root: &str, target: &str) -> Vec<String> {
-        const MAX_VISITS: usize = 1024;
-        struct WalkState {
-            path: Vec<String>,
-            found: Vec<String>,
-            reached: std::collections::HashSet<String>,
-            failed_at: std::collections::HashMap<String, usize>,
-            visits: usize,
-        }
-        fn walk(store: &Store, cur: &str, target: &str, depth: usize, st: &mut WalkState) -> (bool, bool) {
-            if depth >= crate::oci::MAX_INDEX_DEPTH || st.visits >= MAX_VISITS {
-                return (false, false);
+        use std::collections::{HashMap, VecDeque};
+
+        let max_depth = crate::oci::MAX_INDEX_DEPTH;
+        let mut dist_from_root: HashMap<String, usize> = HashMap::new();
+        let mut rev_edges: HashMap<String, Vec<String>> = HashMap::new();
+        let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+        dist_from_root.insert(root.to_owned(), 0);
+        queue.push_back((root.to_owned(), 0));
+
+        while let Some((cur, depth)) = queue.pop_front() {
+            if depth >= max_depth {
+                continue;
             }
-            if st.reached.contains(cur) {
-                return (true, false);
-            }
-            if st.failed_at.get(cur).is_some_and(|&d| d <= depth) {
-                return (false, false);
-            }
-            st.visits += 1;
-            let Ok(bytes) = store.read_manifest(cur) else { return (false, false) };
-            let Ok(m) = crate::oci::Manifest::parse(&bytes) else { return (false, false) };
+            let Ok(bytes) = self.read_manifest(&cur) else { continue };
+            let Ok(m) = crate::oci::Manifest::parse(&bytes) else { continue };
             if !m.is_index() {
-                return (false, false);
+                continue;
             }
-            let mut reached = false;
-            let mut saw_cycle = false;
             for child in &m.manifests {
                 if child.digest == target {
-                    reached = true;
-                    continue;
-                }
-                if depth + 1 >= crate::oci::MAX_INDEX_DEPTH || store.blob_size(&child.digest).is_none() {
-                    continue;
-                }
-                if st.path.iter().any(|p| p == &child.digest) {
-                    saw_cycle = true;
-                    continue;
-                }
-                st.path.push(child.digest.clone());
-                let (hit, child_cycle) = walk(store, &child.digest, target, depth + 1, st);
-                st.path.pop();
-                saw_cycle |= child_cycle;
-                if hit {
-                    if !st.found.iter().any(|d| d == &child.digest) {
-                        st.found.push(child.digest.clone());
+                    let parents = rev_edges.entry(target.to_owned()).or_default();
+                    if !parents.iter().any(|p| p == &cur) {
+                        parents.push(cur.clone());
                     }
-                    reached = true;
+                    continue;
+                }
+                if depth + 1 >= max_depth {
+                    continue;
+                }
+                if !child.media_type.is_empty() && !crate::oci::is_index(&child.media_type) {
+                    continue;
+                }
+                if self.blob_size(&child.digest).is_none() {
+                    continue;
+                }
+                let parents = rev_edges.entry(child.digest.clone()).or_default();
+                if !parents.iter().any(|p| p == &cur) {
+                    parents.push(cur.clone());
+                }
+                if !dist_from_root.contains_key(&child.digest) {
+                    dist_from_root.insert(child.digest.clone(), depth + 1);
+                    queue.push_back((child.digest.clone(), depth + 1));
                 }
             }
-            if reached {
-                st.reached.insert(cur.to_owned());
-            } else if !saw_cycle && st.visits < MAX_VISITS {
-                st.failed_at.entry(cur.to_owned()).and_modify(|d| *d = (*d).min(depth)).or_insert(depth);
-            }
-            (reached, saw_cycle)
         }
-        let mut st = WalkState {
-            path: vec![root.to_owned()],
-            found: Vec::new(),
-            reached: std::collections::HashSet::new(),
-            failed_at: std::collections::HashMap::new(),
-            visits: 0,
-        };
-        walk(self, root, target, 0, &mut st);
-        st.found
+
+        let mut dist_to_target: HashMap<String, usize> = HashMap::new();
+        let mut rqueue: VecDeque<(String, usize)> = VecDeque::new();
+        dist_to_target.insert(target.to_owned(), 0);
+        rqueue.push_back((target.to_owned(), 0));
+
+        while let Some((cur, dist)) = rqueue.pop_front() {
+            if dist >= max_depth {
+                continue;
+            }
+            if let Some(parents) = rev_edges.get(&cur) {
+                for parent in parents {
+                    if !dist_to_target.contains_key(parent) {
+                        dist_to_target.insert(parent.clone(), dist + 1);
+                        rqueue.push_back((parent.clone(), dist + 1));
+                    }
+                }
+            }
+        }
+
+        let mut found: Vec<String> = dist_from_root
+            .into_iter()
+            .filter_map(|(digest, d_from)| {
+                if digest == root {
+                    return None;
+                }
+                let d_to = *dist_to_target.get(&digest)?;
+                (d_from + d_to <= max_depth).then_some(digest)
+            })
+            .collect();
+        found.sort();
+        found
     }
 
     /// Every blob digest `image` owns in this store, including any stored
@@ -2595,6 +2609,100 @@ mod tests {
         }
         assert!(store.find(&format!("other/node@{index}")).unwrap().is_none());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn nested_index_bfs_handles_many_siblings_and_multi_depth_shared_nodes() {
+        const INDEX: &str = "application/vnd.oci.image.index.v1+json";
+        const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+        let root_dir = std::env::temp_dir().join(format!("kiri-store-nested-bfs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root_dir);
+        let store = Store::open(&root_dir).unwrap();
+        let put = |bytes: &[u8]| {
+            let mut w = store.ingest().unwrap();
+            w.write_all(bytes).unwrap();
+            w.finish().unwrap()
+        };
+        let (cfg, cfg_sz) = put(b"{\"os\":\"linux\",\"architecture\":\"amd64\"}");
+        let leaf_bytes = format!(
+            "{{\"schemaVersion\":2,\"mediaType\":\"{MANIFEST}\",\"config\":{{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\"digest\":\"{cfg}\",\"size\":{cfg_sz}}},\"layers\":[]}}"
+        );
+        let (leaf, leaf_sz) = put(leaf_bytes.as_bytes());
+        let mk_idx = |entries: &[(&str, &str, u64)]| -> (String, u64) {
+            let arr: Vec<String> = entries
+                .iter()
+                .map(|(mt, d, sz)| format!("{{\"mediaType\":\"{mt}\",\"digest\":\"{d}\",\"size\":{sz}}}"))
+                .collect();
+            let doc = format!("{{\"schemaVersion\":2,\"mediaType\":\"{INDEX}\",\"manifests\":[{}]}}", arr.join(","));
+            put(doc.as_bytes())
+        };
+
+        // 1. 1,023 sibling leaf descriptors (MAX_CHILDREN - 1) before the nested index must not starve it during prune.
+        let (sib, sib_sz) = put(b"{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"config\":{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\"digest\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"size\":0},\"layers\":[]}");
+        let (inner, inner_sz) = mk_idx(&[(MANIFEST, &leaf, leaf_sz)]);
+        let mut many_entries: Vec<(&str, &str, u64)> = (0..1023).map(|_| (MANIFEST, sib.as_str(), sib_sz)).collect();
+        many_entries.push((INDEX, &inner, inner_sz));
+        let (many_root, _) = mk_idx(&many_entries);
+        let img = Image {
+            name: "many:1".into(),
+            digest: leaf.clone(),
+            index_digest: Some(many_root.clone()),
+            config_digest: cfg.clone(),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/amd64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: RunConfig::default(),
+            mirror: None,
+        };
+        store.put_image(img.clone()).unwrap();
+        let _pins = store.hold_image(&img);
+        assert!(store.image_owns_manifest_digest(&img, &inner));
+        let _ = store.prune_unreferenced_blobs(&[]).unwrap();
+        assert!(store.blob_size(&inner).is_some(), "nested index after 1,030 siblings must survive prune");
+        drop(_pins);
+        store.remove_image("many:1").unwrap();
+
+        // 2. Shared node reachable on both a valid 4-hop branch (root -> a -> shared -> c1 -> leaf)
+        // and an over-depth 9-hop branch (root -> b1..b6 -> shared -> c1 -> leaf):
+        // valid branch nodes are kept, while all 9-hop-only nodes (b1..b6) are NOT retained.
+        let (c1, c1_sz) = mk_idx(&[(MANIFEST, &leaf, leaf_sz)]);
+        let (shared, shared_sz) = mk_idx(&[(INDEX, &c1, c1_sz)]);
+        let (a, a_sz) = mk_idx(&[(INDEX, &shared, shared_sz)]);
+        // Give `b6` a distinct content digest from `a` (extra unused entry) so the
+        // 9-hop branch is genuinely distinct from the 4-hop branch `root -> a -> shared -> c1 -> leaf`.
+        let (b6, b6_sz) = mk_idx(&[(INDEX, &shared, shared_sz), (MANIFEST, &sib, sib_sz)]);
+        let mut b_nodes = vec![b6.clone()];
+        let mut next = (b6, b6_sz);
+        for _ in 0..5 {
+            let (bd, bsz) = mk_idx(&[(INDEX, &next.0, next.1)]);
+            b_nodes.push(bd.clone());
+            next = (bd, bsz);
+        }
+        let b1 = next;
+        let (multi_root, _) = mk_idx(&[(INDEX, &a, a_sz), (INDEX, &b1.0, b1.1)]);
+        let img2 = Image {
+            name: "multi:1".into(),
+            digest: leaf.clone(),
+            index_digest: Some(multi_root.clone()),
+            config_digest: cfg.clone(),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/amd64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: RunConfig::default(),
+            mirror: None,
+        };
+        let refs = store.image_referenced_digests(&img2);
+        for keep in [&a, &shared, &c1] {
+            assert!(refs.contains(keep), "valid 4-hop intermediate {keep} must be referenced");
+        }
+        for drop_b in &b_nodes {
+            assert!(!refs.contains(drop_b), "9-hop-only intermediate {drop_b} must not be referenced");
+        }
+        let _ = fs::remove_dir_all(&root_dir);
     }
 
     #[test]
